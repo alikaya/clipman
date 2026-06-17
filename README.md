@@ -2,7 +2,6 @@
 
 A clipboard manager that opens as a floating bar at the bottom of the screen with a horizontal card list.
 
-![Concept](concept.png)
 
 ## Features
 
