@@ -1,0 +1,16 @@
+{
+  "theme": {
+    "bar_bg": "rgba(16, 18, 24, 0.94)",
+    "card_bg": "rgba(255, 255, 255, 0.06)",
+    "card_hover_bg": "rgba(255, 255, 255, 0.12)",
+    "text_primary": "#e8eef3",
+    "text_secondary": "#9aa5b1",
+    "close_bg": "rgba(255, 255, 255, 0.06)",
+    "close_hover_bg": "rgba(255, 255, 255, 0.14)",
+    "border_color": "rgba(255, 255, 255, 0.08)",
+    "border_radius": 14,
+    "font_family": "JetBrains Mono, monospace"
+  },
+  "max_history": 50,
+  "toggle_key": "Super+V"
+}
