@@ -599,8 +599,58 @@ enum TrayAction {
     Quit,
 }
 
+/// Rendered from `assets/clipman.svg`. Embedded so the tray icon never depends
+/// on the icon theme being able to resolve a name.
+const TRAY_ICON_PNGS: [&[u8]; 6] = [
+    include_bytes!("../assets/clipman-22.png"),
+    include_bytes!("../assets/clipman-24.png"),
+    include_bytes!("../assets/clipman-32.png"),
+    include_bytes!("../assets/clipman-48.png"),
+    include_bytes!("../assets/clipman-64.png"),
+    include_bytes!("../assets/clipman-128.png"),
+];
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/clipman-128.png");
+
+fn decode_png(bytes: &'static [u8]) -> Option<Pixbuf> {
+    Pixbuf::from_read(std::io::Cursor::new(bytes)).ok()
+}
+
+/// Pixbuf rows are RGBA and may carry row padding; SNI wants tightly packed
+/// ARGB32 in network byte order.
+fn pixbuf_to_tray_icon(pixbuf: &Pixbuf) -> Option<ksni::Icon> {
+    if pixbuf.n_channels() != 4 {
+        return None;
+    }
+    let (width, height) = (pixbuf.width(), pixbuf.height());
+    let rowstride = pixbuf.rowstride() as usize;
+    let row_bytes = width as usize * 4;
+    let src = pixbuf.read_pixel_bytes();
+    if src.len() < (height as usize - 1) * rowstride + row_bytes {
+        return None;
+    }
+
+    let mut data = Vec::with_capacity(height as usize * row_bytes);
+    for y in 0..height as usize {
+        let row = &src[y * rowstride..y * rowstride + row_bytes];
+        for px in row.chunks_exact(4) {
+            data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+        }
+    }
+
+    Some(ksni::Icon { width, height, data })
+}
+
+fn tray_icons() -> Vec<ksni::Icon> {
+    TRAY_ICON_PNGS
+        .iter()
+        .filter_map(|png| decode_png(png).as_ref().and_then(pixbuf_to_tray_icon))
+        .collect()
+}
+
 struct ClipManTray {
     tx: std::sync::mpsc::SyncSender<TrayAction>,
+    icons: Vec<ksni::Icon>,
 }
 
 impl ksni::Tray for ClipManTray {
@@ -608,8 +658,15 @@ impl ksni::Tray for ClipManTray {
         "clipman".into()
     }
 
+    /// Deliberately empty: an unresolvable icon name makes some tray hosts
+    /// draw their generic placeholder instead of falling back, so we only
+    /// advertise the pixmaps below.
     fn icon_name(&self) -> String {
-        "edit-paste-symbolic".into()
+        String::new()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.icons.clone()
     }
 
     fn title(&self) -> String {
@@ -767,6 +824,11 @@ fn main() -> Result<()> {
 
 fn build_ui(app: &gtk::Application, config: &Config) -> Result<()> {
     let screen = gdk::Screen::default().context("Ekran bulunamadı")?;
+
+    if let Some(icon) = decode_png(APP_ICON_PNG) {
+        gtk::Window::set_default_icon(&icon);
+    }
+
     let provider = Rc::new(gtk::CssProvider::new());
     let _ = provider.load_from_data(config.theme.to_css().as_bytes());
     gtk::StyleContext::add_provider_for_screen(
@@ -930,7 +992,11 @@ fn build_ui(app: &gtk::Application, config: &Config) -> Result<()> {
             use std::sync::mpsc::sync_channel;
             let (tray_tx, tray_rx) = sync_channel::<TrayAction>(4);
 
-            ksni::TrayService::new(ClipManTray { tx: tray_tx }).spawn();
+            ksni::TrayService::new(ClipManTray {
+                tx: tray_tx,
+                icons: tray_icons(),
+            })
+            .spawn();
 
             let bar_window = bar_window.clone();
             let state = state.clone();
@@ -1580,4 +1646,33 @@ mod libc {
     }
     pub const SIGUSR1: i32 = 10;
     pub type c_int = i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_is_packed_argb32() {
+        let pixbuf = decode_png(TRAY_ICON_PNGS[0]).expect("22px icon decodes");
+        let icon = pixbuf_to_tray_icon(&pixbuf).expect("icon converts");
+
+        assert_eq!((icon.width, icon.height), (22, 22));
+        assert_eq!(icon.data.len(), 22 * 22 * 4);
+
+        let px = |x: usize, y: usize| {
+            let i = (y * 22 + x) * 4;
+            [icon.data[i], icon.data[i + 1], icon.data[i + 2], icon.data[i + 3]]
+        };
+        // Transparent corner, then two opaque pixels as A,R,G,B.
+        assert_eq!(px(0, 0), [0, 0, 0, 0]);
+        assert_eq!(px(11, 11), [255, 173, 161, 250]);
+        assert_eq!(px(11, 2), [253, 224, 231, 255]);
+    }
+
+    #[test]
+    fn every_embedded_size_converts() {
+        assert_eq!(tray_icons().len(), TRAY_ICON_PNGS.len());
+        assert!(decode_png(APP_ICON_PNG).is_some());
+    }
 }

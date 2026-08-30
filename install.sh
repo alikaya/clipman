@@ -37,6 +37,27 @@ info "Binary kopyalanıyor → ${INSTALL_BIN}"
 sudo install -Dm755 "${BUILT_BIN}" "${INSTALL_BIN}"
 success "Binary kuruldu: ${INSTALL_BIN}"
 
+# ── İkonlar ───────────────────────────────────────────────────────────────────
+info "İkonlar kuruluyor..."
+
+ICON_THEME_DIR="/usr/share/icons/hicolor"
+for SIZE in 16 22 24 32 48 64 128 256; do
+    ICON_SRC="assets/${APP_NAME}-${SIZE}.png"
+    [[ -f "${ICON_SRC}" ]] || { warn "Atlandı (yok): ${ICON_SRC}"; continue; }
+    sudo install -Dm644 "${ICON_SRC}" \
+        "${ICON_THEME_DIR}/${SIZE}x${SIZE}/apps/${APP_NAME}.png"
+done
+
+if [[ -f "assets/${APP_NAME}.svg" ]]; then
+    sudo install -Dm644 "assets/${APP_NAME}.svg" \
+        "${ICON_THEME_DIR}/scalable/apps/${APP_NAME}.svg"
+fi
+
+if command -v gtk-update-icon-cache &>/dev/null; then
+    sudo gtk-update-icon-cache -f -t "${ICON_THEME_DIR}" &>/dev/null || true
+fi
+success "İkonlar kuruldu: ${ICON_THEME_DIR}/*/apps/${APP_NAME}.*"
+
 # ── .desktop dosyası ──────────────────────────────────────────────────────────
 info ".desktop dosyası oluşturuluyor..."
 
@@ -45,7 +66,7 @@ Name=ClipMan
 GenericName=Clipboard Manager
 Comment=Floating clipboard history panel
 Exec=${BINARY_NAME}
-Icon=edit-paste
+Icon=${APP_NAME}
 Terminal=false
 Type=Application
 Categories=Utility;
@@ -74,4 +95,5 @@ echo ""
 echo -e "${GREEN}${BOLD}Kurulum tamamlandı!${NC}"
 echo -e "  Binary   : ${INSTALL_BIN}"
 echo -e "  Desktop  : ${INSTALL_DESKTOP}"
+echo -e "  İkonlar  : ${ICON_THEME_DIR}/*/apps/${APP_NAME}.*"
 echo -e "  Çalıştır : ${BINARY_NAME}"
