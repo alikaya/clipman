@@ -1630,6 +1630,16 @@ fn build_card(
         rebuild_cards(&cards_box_del, &state_del);
     });
 
+    // Middle click on the card deletes it (same path as the × button)
+    let del = delete_btn.clone();
+    button.connect_button_press_event(move |_, ev| {
+        if ev.event_type() == gdk::EventType::ButtonPress && ev.button() == 2 {
+            del.clicked();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+
     // Wrap in overlay so delete button floats over the card
     let overlay = gtk::Overlay::new();
     overlay.add(&button);
