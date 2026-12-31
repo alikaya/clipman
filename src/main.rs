@@ -2219,6 +2219,17 @@ fn luminance(c: &gdk::RGBA) -> f64 {
     0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
 }
 
+/// Size an image is decoded at: it fills the card, unless it is so elongated that
+/// filling would need a huge buffer; then it is fitted inside instead.
+fn art_size(width: u32, height: u32, card_width: i32) -> (i32, i32) {
+    const MAX_OVERFLOW: f64 = 8.0;
+    let (w, h) = (width.max(1) as f64, height.max(1) as f64);
+    let (sx, sy) = (card_width as f64 / w, CARD_HEIGHT as f64 / h);
+    let (fit, fill) = (sx.min(sy), sx.max(sy));
+    let scale = if fill / fit > MAX_OVERFLOW { fit } else { fill };
+    ((w * scale).ceil() as i32, (h * scale).ceil() as i32)
+}
+
 /// Paints image and colour cards edge to edge, below the card's own content.
 fn draw_card_art(card: &gtk::Box, cr: &gtk::cairo::Context, kind: Kind, art: Option<&Pixbuf>) {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -2308,14 +2319,8 @@ fn build_card(
     match (&entry.content, kind) {
         (ClipContent::Image { path, width, height }, _) => {
             meta = entry.preview_text();
-            let (w, h) = ((*width).max(1) as f64, (*height).max(1) as f64);
-            let scale = (card_width as f64 / w).max(CARD_HEIGHT as f64 / h);
-            let art = Pixbuf::from_file_at_scale(
-                path,
-                (w * scale).ceil() as i32,
-                (h * scale).ceil() as i32,
-                false,
-            ).ok();
+            let (w, h) = art_size(*width, *height, card_width);
+            let art = Pixbuf::from_file_at_scale(path, w, h, false).ok();
             card.connect_draw(move |c, cr| {
                 draw_card_art(c, cr, kind, art.as_ref());
                 glib::Propagation::Proceed
@@ -2613,6 +2618,15 @@ mod tests {
             ("Hyprland".into(), "github.com/hyprwm".into())
         );
         assert_eq!(link_parts("https://www.th.com.tr"), ("th.com.tr".into(), "th.com.tr".into()));
+    }
+
+    #[test]
+    fn elongated_images_do_not_blow_up() {
+        assert_eq!(art_size(1920, 1080, 320), (427, 240));
+        for (w, h) in [(20000, 1), (1, 20000), (u32::MAX, 1), (0, 0)] {
+            let (aw, ah) = art_size(w, h, 320);
+            assert!((1..=320 * 8).contains(&aw) && (1..=CARD_HEIGHT * 8).contains(&ah), "{w}x{h}: {aw}x{ah}");
+        }
     }
 
     #[test]
