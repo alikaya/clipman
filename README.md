@@ -113,6 +113,15 @@ cp config.dark.json ~/.config/clipman/config.json
 | `border_color` | Card border color |
 | `border_radius` | Corner roundness (px) |
 | `font_family` | Font family |
+| `accent` | Selected card, active filter, status dot |
+| `text_color` | Text card tint and icon |
+| `link_color` | Link card tint and icon |
+| `code_color` | Code card tint, icon and keywords |
+| `file_color` | File card tint and icon |
+
+`width_percent` (top level, default `90`) sets how much of the monitor's width the panel covers, from 30 to 100.
+
+Color and width changes in `config.json` apply the next time the panel opens.
 
 ## Data Directory
 

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
@@ -18,9 +18,14 @@ use serde::{Deserialize, Serialize};
 
 const APP_ID: &str = "dev.clipman.ClipMan";
 const MAX_HISTORY: usize = 50;
-const CARD_WIDTH: i32 = 160;
-const CARD_HEIGHT: i32 = 100;
-const BAR_HEIGHT: i32 = 140;
+/// Cards never change height; their width fills the panel.
+const CARD_HEIGHT: i32 = 240;
+const CARD_MIN_WIDTH: i32 = 300;
+const CARD_GAP: i32 = 12;
+/// Share of the monitor's width the panel covers, in percent.
+const WIDTH_PERCENT: i32 = 90;
+/// Horizontal padding and border of `.clipman-bar`, both sides.
+const BAR_INSET: i32 = 38;
 const BAR_MARGIN: i32 = 8;
 const POLL_INTERVAL_MS: u32 = 500;
 
@@ -48,6 +53,18 @@ struct Theme {
     border_radius: i32,
     #[serde(default = "default_font_family")]
     font_family: String,
+    /// Selected card, active filter, status dot
+    #[serde(default = "default_accent")]
+    accent: String,
+    /// Card tint and icon per kind of content
+    #[serde(default = "default_text_color")]
+    text_color: String,
+    #[serde(default = "default_link_color")]
+    link_color: String,
+    #[serde(default = "default_code_color")]
+    code_color: String,
+    #[serde(default = "default_file_color")]
+    file_color: String,
 }
 
 fn default_bar_bg() -> String { "rgba(240, 242, 245, 0.70)".into() }
@@ -60,6 +77,11 @@ fn default_close_hover_bg() -> String { "rgba(0, 0, 0, 0.12)".into() }
 fn default_border_color() -> String { "rgba(0, 0, 0, 0.08)".into() }
 fn default_border_radius() -> i32 { 14 }
 fn default_font_family() -> String { "Inter, Cantarell, sans-serif".into() }
+fn default_accent() -> String { "#3beed3".into() }
+fn default_text_color() -> String { "#afb9d8".into() }
+fn default_link_color() -> String { "#4a90f0".into() }
+fn default_code_color() -> String { "#8b6cf0".into() }
+fn default_file_color() -> String { "#e0a060".into() }
 
 impl Default for Theme {
     fn default() -> Self {
@@ -74,109 +96,297 @@ impl Default for Theme {
             border_color: default_border_color(),
             border_radius: default_border_radius(),
             font_family: default_font_family(),
+            accent: default_accent(),
+            text_color: default_text_color(),
+            link_color: default_link_color(),
+            code_color: default_code_color(),
+            file_color: default_file_color(),
         }
     }
 }
 
 impl Theme {
+    fn is_light(&self) -> bool {
+        gdk::RGBA::parse(&self.text_primary).is_ok_and(|c| luminance(&c) < 0.5)
+    }
+
+    /// Glass look shared by every theme. Blur is the compositor's job; GTK3
+    /// cannot do it itself.
     fn to_css(&self) -> String {
-        format!(
+        let mut css = format!(
             r#"
+window.clipman-window {{
+  background: transparent;
+  color: {text_primary};
+  font-family: "{font}";
+}}
+
 .clipman-bar {{
   background-color: {bar_bg};
-  border-top-left-radius: {radius}px;
-  border-top-right-radius: {radius}px;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-  padding: 10px 14px;
-  font-family: "{font}";
-}}
-
-.clipman-card {{
-  background: {card_bg};
+  background-image: linear-gradient(to bottom, rgba(255,255,255,0.05), rgba(255,255,255,0.0) 40%);
   border: 1px solid {border};
-  border-radius: {card_radius}px;
-  padding: 10px;
-  min-width: {card_w}px;
-  min-height: {card_h}px;
-  transition: background 150ms ease;
+  border-radius: {radius}px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.18);
+  padding: 14px 18px 12px 18px;
 }}
 
-.clipman-card:hover {{
-  background: {card_hover};
-  box-shadow: 0 2px 8px rgba(0,0,0,0.10);
-}}
-
-.clipman-card-text {{
-  color: {text_primary};
-  font-size: 11px;
-  font-family: "{font}";
-}}
-
-.clipman-card-type-icon {{
-  color: {text_secondary};
-  font-size: 18px;
-}}
-
-.clipman-card-time {{
-  color: {text_secondary};
-  font-size: 10px;
-  font-family: "{font}";
-}}
-
-.clipman-close-btn {{
-  background-color: {close_bg};
-  border: none;
-  border-radius: 50%;
-  min-width: 28px;
-  min-height: 28px;
+.clipman-bar button {{
+  background: none;
+  border: 1px solid transparent;
+  box-shadow: none;
+  text-shadow: none;
+  min-width: 0;
+  min-height: 0;
   padding: 0;
   color: {text_primary};
+  transition: background-color 160ms ease, border-color 160ms ease;
 }}
 
-.clipman-close-btn:hover {{
-  background-color: {close_hover};
+.clipman-bar button:focus {{
+  border-color: {accent};
 }}
 
-.clipman-clear-btn {{
-  background-color: {close_bg};
-  border: none;
-  border-radius: 6px;
-  padding: 2px 10px;
-  color: {text_primary};
-}}
-
-.clipman-clear-btn:hover {{
-  background-color: {close_hover};
+.clipman-logo {{
+  color: {accent};
 }}
 
 .clipman-title {{
+  font-size: 21px;
+  font-weight: 600;
+}}
+
+.clipman-divider {{
+  background-color: alpha({text_primary}, 0.16);
+  min-width: 1px;
+  min-height: 1px;
+}}
+
+.clipman-bar button.clipman-filter {{
+  border-radius: 10px;
+  padding: 7px 11px;
+  font-size: 13px;
+}}
+
+.clipman-bar button.clipman-filter:hover, .clipman-bar button.clipman-tool:hover {{
+  background: {close_hover};
+}}
+
+.clipman-bar button.clipman-filter.active {{
+  background: alpha({accent}, 0.18);
+  border-color: alpha({accent}, 0.25);
+}}
+
+.clipman-bar button.clipman-tool {{
+  border-radius: 10px;
+  padding: 7px;
+}}
+
+.clipman-search {{
+  background-color: {close_bg};
+  border: 1px solid {border};
+  border-radius: 10px;
+  padding: 3px 6px 3px 11px;
+}}
+
+.clipman-search.focused {{
+  border-color: {accent};
+}}
+
+.clipman-search entry {{
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-height: 26px;
+  padding: 0;
   color: {text_primary};
   font-size: 13px;
-  font-weight: 600;
-  font-family: "{font}";
 }}
 
-.clipman-empty {{
-  color: {text_secondary};
-  font-size: 12px;
-  font-family: "{font}";
-}}
-
-.clipman-delete-btn {{
-  background-color: rgba(220, 53, 69, 0.85);
-  border: none;
-  border-radius: 50%;
+.clipman-key {{
+  background-color: {close_bg};
+  border: 1px solid {border};
+  border-radius: 6px;
   min-width: 20px;
   min-height: 20px;
-  padding: 0;
-  color: #ffffff;
+  padding: 0 4px;
   font-size: 11px;
-  font-weight: bold;
 }}
 
-.clipman-delete-btn:hover {{
-  background-color: rgba(185, 28, 28, 1.0);
+.clipman-muted {{
+  color: mix({text_secondary}, {text_primary}, 0.4);
+  font-size: 13px;
+}}
+
+.clipman-status {{
+  background-color: {accent};
+  border-radius: 4px;
+  min-width: 8px;
+  min-height: 8px;
+}}
+
+.clipman-bar button.clipman-page {{
+  background: alpha({text_primary}, 0.28);
+  border: none;
+  border-radius: 3px;
+  min-width: 11px;
+  min-height: 5px;
+}}
+
+.clipman-bar button.clipman-page:hover {{
+  background: alpha({text_primary}, 0.5);
+}}
+
+.clipman-bar button.clipman-page.active {{
+  background: {accent};
+  min-width: 18px;
+}}
+
+.clipman-card {{
+  background-color: {card_bg};
+  border: 1px solid {border};
+  border-radius: {card_radius}px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.10);
+  padding: 12px 14px;
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}}
+
+.clipman-card.hover {{
+  background-color: {card_hover};
+}}
+
+.clipman-card.selected {{
+  border-color: {accent};
+  box-shadow: inset 0 0 0 1px {accent};
+}}
+
+.clipman-card-kind {{
+  font-size: 14px;
+  font-weight: 500;
+}}
+
+.clipman-card-text {{
+  font-size: 13px;
+}}
+
+.clipman-card-text.short {{
+  font-size: 19px;
+  font-weight: 600;
+}}
+
+.clipman-card-text.code {{
+  font-family: "Adwaita Mono, JetBrains Mono, monospace";
+  font-size: 13px;
+}}
+
+.clipman-link-host {{
+  background-color: alpha({text_primary}, 0.16);
+  border-radius: 18px;
+  min-width: 36px;
+  min-height: 36px;
+  font-size: 17px;
+  font-weight: 600;
+}}
+
+.clipman-bar button.clipman-action {{
+  border-radius: 7px;
+  padding: 4px;
+  opacity: 0;
+}}
+
+.clipman-bar button.clipman-action.flush {{
+  padding-left: 0;
+}}
+
+.clipman-bar button.clipman-action.always,
+.clipman-card.hover button.clipman-action,
+.clipman-card.selected button.clipman-action {{
+  opacity: 1;
+}}
+
+.clipman-bar button.clipman-action:hover {{
+  background: alpha({text_primary}, 0.18);
+}}
+
+.clipman-bar button.clipman-action.pinned {{
+  color: {accent};
+}}
+
+.clipman-bar button.clipman-copy {{
+  border-color: alpha({accent}, 0.55);
+  color: {accent};
+  padding: 4px 8px;
+}}
+
+.kind-image, .kind-image .clipman-muted, .kind-image button.clipman-action,
+.ink-light, .ink-light .clipman-muted, .ink-light button.clipman-action {{
+  color: #ffffff;
+}}
+
+.ink-dark, .ink-dark .clipman-muted, .ink-dark button.clipman-action {{
+  color: #0b1a20;
+}}
+
+.kind-image, .kind-image.hover, .kind-color, .kind-color.hover {{
+  background-color: transparent;
+}}
+
+.kind-color .clipman-meta {{
+  font-size: 18px;
+  font-weight: 600;
+}}
+
+window.clipman-settings {{
+  background-color: {bar_bg};
+  background-image: linear-gradient(to bottom, rgba(255,255,255,0.05), rgba(255,255,255,0.0) 40%);
+  color: {text_primary};
+  font-family: "{font}";
+}}
+
+.clipman-settings separator {{
+  background: {border};
+}}
+
+.clipman-settings entry, .clipman-settings spinbutton, .clipman-settings button {{
+  background: {close_bg};
+  border: 1px solid {border};
+  border-radius: 10px;
+  box-shadow: none;
+  color: {text_primary};
+  text-shadow: none;
+}}
+
+.clipman-settings spinbutton entry, .clipman-settings spinbutton button {{
+  background: none;
+  border: none;
+}}
+
+.clipman-settings button:hover {{
+  background: {close_hover};
+}}
+
+.clipman-settings entry:focus, .clipman-settings spinbutton:focus, .clipman-settings button:focus {{
+  border-color: {accent};
+}}
+
+.clipman-settings button.suggested-action {{
+  background: alpha({accent}, 0.26);
+  border-color: alpha({accent}, 0.60);
+}}
+
+.clipman-settings button.suggested-action:hover {{
+  background: alpha({accent}, 0.42);
+}}
+
+/* Popups are separate surfaces without blur: stack the tint until it is solid. */
+.clipman-settings menu {{
+  background: linear-gradient({bar_bg}, {bar_bg}), linear-gradient({bar_bg}, {bar_bg}), linear-gradient({bar_bg}, {bar_bg});
+  border: 1px solid {border};
+  color: {text_primary};
+}}
+
+.clipman-settings menu menuitem:hover {{
+  background: alpha({accent}, 0.30);
+  color: {text_primary};
 }}
 "#,
             bar_bg = self.bar_bg,
@@ -189,11 +399,103 @@ impl Theme {
             border = self.border_color,
             radius = self.border_radius,
             card_radius = (self.border_radius - 2).max(4),
-            card_w = CARD_WIDTH,
-            card_h = CARD_HEIGHT,
             font = self.font_family,
-        )
+            accent = self.accent,
+        );
+
+        for (class, tint) in [
+            ("kind-text", &self.text_color),
+            ("kind-link", &self.link_color),
+            ("kind-code", &self.code_color),
+            ("kind-file", &self.file_color),
+        ] {
+            css.push_str(&format!(
+                r#"
+.{class} {{
+  background-image: linear-gradient(to bottom, alpha({tint}, 0.10), alpha({tint}, 0.20));
+}}
+
+.{class} .clipman-card-icon {{
+  color: mix({tint}, {text_primary}, 0.15);
+}}
+"#,
+                text_primary = self.text_primary,
+            ));
+        }
+        css.push_str(&format!(
+            r#"
+.kind-text.selected {{
+  background-image: linear-gradient(to bottom, alpha({accent}, 0.20), alpha({accent}, 0.10));
+}}
+
+.kind-text.selected .clipman-card-icon, .kind-text.selected .clipman-card-kind,
+.clipman-bar button.clipman-copy {{
+  color: {accent_ink};
+}}
+"#,
+            accent = self.accent,
+            accent_ink = if self.is_light() { ink(&self.accent, true) } else { self.accent.clone() },
+        ));
+        css
     }
+}
+
+// ─── Icons ───────────────────────────────────────────────────────────────────
+
+/// Line icons on a 24×24 grid. Only their alpha is used: `icon()` paints them in
+/// the widget's CSS `color`.
+fn icon_path(name: &str) -> &'static str {
+    match name {
+        "logo" => r#"<g fill="white" stroke="none"><path d="M12 2 23 7.5 12 13 1 7.5Z"/><path opacity=".8" d="M1 12 4.5 10.2 12 14 19.5 10.2 23 12 12 17.5Z"/><path opacity=".6" d="M1 16.5 4.5 14.7 12 18.5 19.5 14.7 23 16.5 12 22Z"/></g>"#,
+        "all" => r#"<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>"#,
+        "pin" => r#"<g transform="rotate(45 12 12)"><path d="M9 3h6M10 3v7l-3.5 4.5h11L14 10V3M12 14.5V22"/></g>"#,
+        "text" => r#"<path d="M4.5 7.5V4.5h15v3M12 4.5v15M8.5 19.5h7"/>"#,
+        "image" => r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m3.5 17 5-5.5 4 4 3-3 5 4.5"/><circle cx="15.5" cy="8.5" r="1"/>"#,
+        "link" => r#"<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3.3-3.3a4.5 4.5 0 0 0-6.4-6.4L12 5.6M14 10a4.5 4.5 0 0 0-6.4 0l-3.3 3.3a4.5 4.5 0 0 0 6.4 6.4l1.3-1.3"/>"#,
+        "code" => r#"<path d="m8 6-6 6 6 6M16 6l6 6-6 6"/>"#,
+        "color" => r#"<path d="M12 2.5S5 10 5 14.5a7 7 0 0 0 14 0C19 10 12 2.5 12 2.5Z"/>"#,
+        "file" => r#"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8ZM14 3v5h5"/>"#,
+        "search" => r#"<circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>"#,
+        "trash" => r#"<path d="M3.5 6.5h17M9 6.5v-3h6v3M5.5 6.5l1 14h11l1-14M10 10.5v6M14 10.5v6"/>"#,
+        "close" => r#"<path d="M5 5l14 14M19 5 5 19"/>"#,
+        "enter" => r#"<path d="M20 5v6a3 3 0 0 1-3 3H4M8.5 9.5 4 14l4.5 4.5"/>"#,
+        "left" => r#"<path d="M20 12H4M10 6l-6 6 6 6"/>"#,
+        "right" => r#"<path d="M4 12h16M14 6l6 6-6 6"/>"#,
+        "open" => r#"<path d="M6 18 18 6M8 6h10v10"/>"#,
+        _ => "",
+    }
+}
+
+fn icon(name: &str, size: i32) -> gtk::DrawingArea {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{0}" height="{0}" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{1}</svg>"#,
+        size * 2,
+        icon_path(name),
+    );
+    let loader = gdk_pixbuf::PixbufLoader::new();
+    let loaded = loader.write(svg.as_bytes()).is_ok();
+    let pixbuf = if loader.close().is_ok() && loaded { loader.pixbuf() } else { None };
+
+    let area = gtk::DrawingArea::new();
+    area.set_size_request(size, size);
+    area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
+    area.connect_draw(move |w, cr| {
+        if let Some(pixbuf) = &pixbuf {
+            let ctx = w.style_context();
+            let c = ctx.color(ctx.state());
+            cr.scale(0.5, 0.5);
+            cr.push_group();
+            cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
+            let _ = cr.paint();
+            if let Ok(mask) = cr.pop_group() {
+                cr.set_source_rgba(c.red(), c.green(), c.blue(), c.alpha());
+                let _ = cr.mask(&mask);
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    area
 }
 
 // ─── Clipboard Entry ─────────────────────────────────────────────────────────
@@ -228,13 +530,13 @@ impl ClipEntry {
         let raw = match &self.content {
             ClipContent::Text(t) => {
                 let trimmed = t.trim().replace('\0', "");
-                truncate_chars(&trimmed, 80)
+                truncate_chars(&trimmed, 340)
             }
             ClipContent::Link(url) => {
                 truncate_chars(url, 40)
             }
             ClipContent::Image { width, height, .. } => {
-                format!("Image {}×{}", width, height)
+                format!("{} × {}", width, height)
             }
             ClipContent::File(path) => {
                 std::path::Path::new(path)
@@ -246,13 +548,35 @@ impl ClipEntry {
         raw.replace('\0', "")
     }
 
-    fn type_icon(&self) -> &str {
+    fn kind(&self) -> Kind {
         match &self.content {
-            ClipContent::Text(_) => "𝐀",
-            ClipContent::Image { .. } => "🖼",
-            ClipContent::Link(_) => "🔗",
-            ClipContent::File(_) => "📄",
+            ClipContent::Image { .. } => Kind::Image,
+            ClipContent::Link(_) => Kind::Link,
+            ClipContent::File(_) => Kind::File,
+            ClipContent::Text(t) => {
+                if let Some(rgba) = parse_color(t) {
+                    Kind::Color(rgba)
+                } else if let Some(lang) = detect_code(t) {
+                    Kind::Code(lang)
+                } else {
+                    Kind::Text
+                }
+            }
         }
+    }
+
+    fn matches(&self, filter: Filter, query: &str) -> bool {
+        let in_filter = match filter {
+            Filter::All => true,
+            Filter::Pinned => self.pinned,
+            Filter::Text => matches!(self.kind(), Kind::Text | Kind::Color(_) | Kind::File),
+            Filter::Image => matches!(self.kind(), Kind::Image),
+            Filter::Link => matches!(self.kind(), Kind::Link),
+            Filter::Code => matches!(self.kind(), Kind::Code(_)),
+        };
+        in_filter
+            && (query.is_empty()
+                || fold(&self.raw_text().unwrap_or_else(|| self.preview_text())).contains(&fold(query)))
     }
 
     fn time_ago(&self) -> String {
@@ -260,13 +584,13 @@ impl ClipEntry {
             let now = Utc::now();
             let diff = now.signed_duration_since(dt);
             if diff.num_seconds() < 60 {
-                "az önce".to_string()
+                "Şimdi".to_string()
             } else if diff.num_minutes() < 60 {
-                format!("{} dk önce", diff.num_minutes())
+                format!("{} dk", diff.num_minutes())
             } else if diff.num_hours() < 24 {
-                format!("{} sa önce", diff.num_hours())
+                format!("{} sa", diff.num_hours())
             } else {
-                format!("{} gün önce", diff.num_days())
+                format!("{} gün", diff.num_days())
             }
         } else {
             String::new()
@@ -283,6 +607,176 @@ impl ClipEntry {
     }
 }
 
+/// What a card shows. Code and colours are recognised when drawing; the history
+/// file still stores them as plain text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    Image,
+    Link,
+    File,
+    Code(&'static str),
+    Color(gdk::RGBA),
+}
+
+impl Kind {
+    /// (CSS class, icon, label)
+    fn look(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Kind::Text => ("kind-text", "text", "Metin"),
+            Kind::Image => ("kind-image", "image", "Görsel"),
+            Kind::Link => ("kind-link", "link", "Bağlantı"),
+            Kind::File => ("kind-file", "file", "Dosya"),
+            Kind::Code(_) => ("kind-code", "code", "Kod"),
+            Kind::Color(_) => ("kind-color", "color", "Renk"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Pinned,
+    Text,
+    Image,
+    Link,
+    Code,
+}
+
+const FILTERS: [(Filter, &str, &str); 6] = [
+    (Filter::All, "all", "Tümü"),
+    (Filter::Pinned, "pin", "Sabitler"),
+    (Filter::Text, "text", "Metin"),
+    (Filter::Image, "image", "Görsel"),
+    (Filter::Link, "link", "Bağlantı"),
+    (Filter::Code, "code", "Kod"),
+];
+
+/// Case folding for search that treats I, İ, ı and i as the same letter.
+fn fold(s: &str) -> String {
+    s.replace(['I', 'İ', 'ı'], "i").to_lowercase()
+}
+
+fn parse_color(text: &str) -> Option<gdk::RGBA> {
+    let t = text.trim();
+    let hex = t.strip_prefix('#').is_some_and(|h| {
+        h.chars().all(|c| c.is_ascii_hexdigit())
+            // "#123" is more likely an issue number than a colour
+            && (h.len() == 6 || (h.len() == 3 && h.chars().any(|c| c.is_ascii_alphabetic())))
+    });
+    let func = t.len() < 40 && (t.starts_with("rgb(") || t.starts_with("rgba("));
+    if hex || func { gdk::RGBA::parse(t).ok() } else { None }
+}
+
+/// Guesses the language of a snippet; `None` means it reads as prose.
+fn detect_code(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    if t.len() < 6 {
+        return None;
+    }
+    if t.starts_with(['{', '[']) && t.len() < 200_000 && serde_json::from_str::<serde_json::Value>(t).is_ok() {
+        return Some("JSON");
+    }
+    let head: String = t.chars().take(4000).collect();
+    let has = |p: &str| head.contains(p);
+    let line_starts = |p: &str| head.lines().any(|l| l.trim_start().starts_with(p));
+    let upper = head.to_uppercase();
+
+    if t.starts_with('<') && (has("</") || has("/>")) {
+        return Some("HTML");
+    }
+    if (has("fn ") && has("(") && has("{")) || has("let mut ") || (line_starts("impl ") && has("{"))
+        || (line_starts("use ") && has("::")) {
+        return Some("Rust");
+    }
+    if (line_starts("def ") && has("):")) || (line_starts("from ") && has(" import ")) || line_starts("import os") {
+        return Some("Python");
+    }
+    if (line_starts("function ") && has("{")) || (has("=>") && has("("))
+        || ((line_starts("const ") || line_starts("let ")) && has(" = ")) {
+        return Some("JavaScript");
+    }
+    if (upper.starts_with("SELECT ") && upper.contains("FROM ")) || upper.starts_with("INSERT INTO ")
+        || (upper.starts_with("UPDATE ") && upper.contains(" SET ")) {
+        return Some("SQL");
+    }
+    let mut words = t.split_whitespace();
+    let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let shell = ["sudo", "cargo", "npm", "pacman", "yay", "systemctl", "docker", "curl", "ssh", "pkill", "hyprctl", "chmod", "mkdir"]
+        .contains(&first)
+        // "git" is also a Turkish verb
+        || (first == "git" && ["add", "commit", "push", "pull", "status", "log", "diff", "checkout", "switch", "clone", "merge", "rebase", "stash", "fetch"].contains(&second));
+    if t.starts_with("#!/") || (shell && !second.is_empty() && t.is_ascii()) {
+        return Some("Shell");
+    }
+    let lines: Vec<&str> = head.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    let codey = lines.iter().filter(|l| l.ends_with([';', '{', '}'])).count();
+    (lines.len() >= 2 && codey * 2 >= lines.len()).then_some("")
+}
+
+/// Theme colour as "#rrggbb" for text on a card: lightened on dark themes,
+/// darkened on light ones.
+fn ink(color: &str, light_theme: bool) -> String {
+    let c = gdk::RGBA::parse(color).unwrap_or(gdk::RGBA::new(0.5, 0.5, 0.5, 1.0));
+    let ch = |v: f64| ((if light_theme { v * 0.6 } else { v + (1.0 - v) * 0.3 }) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", ch(c.red()), ch(c.green()), ch(c.blue()))
+}
+
+/// Pango markup for a snippet: keywords, calls and strings get a theme colour.
+fn highlight(code: &str, theme: &Theme) -> String {
+    const KEYWORDS: [&str; 40] = [
+        "fn", "let", "mut", "pub", "use", "impl", "struct", "enum", "match", "mod", "const", "static",
+        "if", "else", "for", "while", "loop", "in", "return", "async", "await", "def", "class", "import",
+        "from", "function", "var", "new", "true", "false", "null", "None", "self", "SELECT", "FROM",
+        "WHERE", "INSERT", "UPDATE", "SET", "sudo",
+    ];
+    let light = theme.is_light();
+    let keyword = ink(&theme.code_color, light);
+    let call = ink(&theme.file_color, light);
+    let string = ink(&theme.accent, light);
+    let paint = |color: &str, s: &str| {
+        format!("<span foreground=\"{color}\">{}</span>", glib::markup_escape_text(s))
+    };
+
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let c = chars[i];
+        i += 1;
+        if c.is_alphabetic() || c == '_' {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') { i += 1; }
+            let word: String = chars[start..i].iter().collect();
+            if KEYWORDS.contains(&word.as_str()) {
+                out.push_str(&paint(&keyword, &word));
+            } else if chars.get(i) == Some(&'(') {
+                out.push_str(&paint(&call, &word));
+            } else {
+                out.push_str(&glib::markup_escape_text(&word));
+            }
+        } else if c == '"' {
+            while i < chars.len() && chars[i] != '"' && chars[i] != '\n' { i += 1; }
+            if chars.get(i) == Some(&'"') { i += 1; }
+            out.push_str(&paint(&string, &chars[start..i].iter().collect::<String>()));
+        } else {
+            out.push_str(&glib::markup_escape_text(&c.to_string()));
+        }
+    }
+    out
+}
+
+/// "https://github.com/hyprwm/Hyprland" → ("Hyprland", "github.com/hyprwm")
+fn link_parts(url: &str) -> (String, String) {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest).trim_end_matches('/');
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    match rest.rsplit_once('/') {
+        Some((parent, last)) => (last.to_string(), parent.to_string()),
+        None => (rest.to_string(), rest.to_string()),
+    }
+}
+
 // ─── Config ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,11 +785,14 @@ struct Config {
     theme: Theme,
     #[serde(default = "default_max_history")]
     max_history: usize,
+    #[serde(default = "default_width_percent")]
+    width_percent: i32,
     #[serde(default = "default_toggle_key")]
     toggle_key: String,
 }
 
 fn default_max_history() -> usize { MAX_HISTORY }
+fn default_width_percent() -> i32 { WIDTH_PERCENT }
 fn default_toggle_key() -> String { "Super+V".into() }
 
 impl Default for Config {
@@ -303,6 +800,7 @@ impl Default for Config {
         Self {
             theme: Theme::default(),
             max_history: MAX_HISTORY,
+            width_percent: WIDTH_PERCENT,
             toggle_key: default_toggle_key(),
         }
     }
@@ -500,13 +998,18 @@ struct AppState {
     last_clip_text: String,
     max_history: usize,
     visible: bool,
+    filter: Filter,
+    query: String,
+    /// Index into the filtered list.
+    selected: usize,
 }
 
 impl AppState {
     fn new(max_history: usize) -> Self {
         let entries = load_history();
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-        let last_clip_text = entries.first()
+        // Pinned entries sort first, so the last copied one is the newest by id
+        let last_clip_text = entries.iter().max_by_key(|e| e.id)
             .and_then(|e| e.raw_text())
             .unwrap_or_default();
         Self {
@@ -515,6 +1018,9 @@ impl AppState {
             last_clip_text,
             max_history,
             visible: false,
+            filter: Filter::All,
+            query: String::new(),
+            selected: 0,
         }
     }
 
@@ -523,6 +1029,11 @@ impl AppState {
             return false;
         }
         self.last_clip_text = text.clone();
+
+        // Copying a pinned entry must not leave a second, unpinned copy behind
+        if self.entries.iter().any(|e| e.pinned && e.raw_text().is_some_and(|t| t.trim() == text.trim())) {
+            return false;
+        }
 
         let content = if is_url(&text) {
             ClipContent::Link(text)
@@ -550,8 +1061,10 @@ impl AppState {
     }
 
     fn add_image(&mut self, path: String, width: u32, height: u32) -> bool {
-        // Simple dedup by path
-        if self.entries.first().map(|e| matches!(&e.content, ClipContent::Image { path: p, .. } if p == &path)).unwrap_or(false) {
+        // The clipboard is polled, so the same image arrives again and again.
+        // Pinned entries sort first: look at the newest entry, not the first one.
+        let same = |e: &ClipEntry| matches!(&e.content, ClipContent::Image { path: p, .. } if *p == path);
+        if self.newest().is_some_and(same) || self.entries.iter().any(|e| e.pinned && same(e)) {
             return false;
         }
 
@@ -566,6 +1079,22 @@ impl AppState {
         self.truncate();
         save_history(&self.entries);
         true
+    }
+
+    fn newest(&self) -> Option<&ClipEntry> {
+        self.entries.iter().max_by_key(|e| e.id)
+    }
+
+    fn filtered(&self) -> Vec<&ClipEntry> {
+        self.entries.iter().filter(|e| e.matches(self.filter, &self.query)).collect()
+    }
+
+    fn toggle_pin(&mut self, id: u64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.pinned = !e.pinned;
+        }
+        self.truncate(); // also re-sorts
+        save_history(&self.entries);
     }
 
     fn remove(&mut self, id: u64) {
@@ -846,115 +1375,33 @@ fn build_ui(app: &gtk::Application, config: &Config) -> Result<()> {
     bar_window.set_decorated(false);
     bar_window.set_resizable(false);
 
+    bar_window.style_context().add_class("clipman-window");
+
     bar_window.init_layer_shell();
+    // Compositor blur rules match on this name.
+    bar_window.set_namespace("clipman");
     bar_window.set_layer(Layer::Overlay);
     bar_window.set_anchor(Edge::Bottom, true);
-    bar_window.set_anchor(Edge::Left, true);
-    bar_window.set_anchor(Edge::Right, true);
     bar_window.set_layer_shell_margin(Edge::Bottom, BAR_MARGIN);
-    bar_window.set_layer_shell_margin(Edge::Left, BAR_MARGIN * 4);
-    bar_window.set_layer_shell_margin(Edge::Right, BAR_MARGIN * 4);
     bar_window.set_keyboard_mode(gtk_layer_shell::KeyboardMode::OnDemand);
 
-    bar_window.set_default_size(-1, BAR_HEIGHT);
-
-    // ── Main bar container ──
-    let bar_root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    bar_root.style_context().add_class("clipman-bar");
-
-    // ── Header row: title + close ──
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    header.set_margin_bottom(8);
-
-    let title_label = gtk::Label::new(Some("Pano Geçmişi"));
-    title_label.style_context().add_class("clipman-title");
-    header.pack_start(&title_label, false, false, 0);
-
-    let header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    header.pack_start(&header_spacer, true, true, 0);
-
-    let clear_btn = gtk::Button::with_label("Temizle");
-    clear_btn.style_context().add_class("clipman-clear-btn");
-    clear_btn.set_relief(gtk::ReliefStyle::None);
-    header.pack_start(&clear_btn, false, false, 0);
-
-    let close_btn = gtk::Button::with_label("✕");
-    close_btn.style_context().add_class("clipman-close-btn");
-    close_btn.set_relief(gtk::ReliefStyle::None);
-    header.pack_start(&close_btn, false, false, 0);
-
-    bar_root.pack_start(&header, false, false, 0);
-
-    // ── Scrollable horizontal list ──
-    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-    scroll.set_kinetic_scrolling(true);
-
-    let cards_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    cards_box.set_margin_start(4);
-    cards_box.set_margin_end(4);
-    scroll.add(&cards_box);
-
-    bar_root.pack_start(&scroll, true, true, 0);
-
+    let (bar, bar_root) = build_bar(bar_window.upcast_ref(), &state, &config, &provider);
     bar_window.add(&bar_root);
-
-    // Store references
-    let cards_box = Rc::new(cards_box);
-    let bar_window = Rc::new(bar_window);
-
-    // ── Wire up close button ──
-    {
-        let bar_window = bar_window.clone();
-        let state = state.clone();
-        close_btn.connect_clicked(move |_| {
-            bar_window.hide();
-            state.borrow_mut().visible = false;
-        });
-    }
-
-    // ── Wire up clear button ──
-    {
-        let state = state.clone();
-        let cards_box = cards_box.clone();
-        clear_btn.connect_clicked(move |_| {
-            state.borrow_mut().clear();
-            rebuild_cards(&cards_box, &state);
-        });
-    }
-
-    // ── ESC key to close ──
-    {
-        let bar_window_ref = bar_window.clone();
-        let state = state.clone();
-        bar_window.connect_key_press_event(move |_, event| {
-            if event.keyval() == gdk::keys::constants::Escape {
-                bar_window_ref.hide();
-                state.borrow_mut().visible = false;
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-    }
-
-    // Build initial cards
-    rebuild_cards(&cards_box, &state);
 
     // ── Clipboard polling ──
     {
         let state = state.clone();
-        let cards_box = cards_box.clone();
+        let bar = bar.clone();
         glib::timeout_add_local(Duration::from_millis(POLL_INTERVAL_MS as u64), move || {
-            poll_clipboard(&state, &cards_box);
+            poll_clipboard(&state, &bar);
             glib::ControlFlow::Continue
         });
     }
 
     // ── Global hotkey (XGrabKey) + SIGUSR1 fallback ──
     {
-        let bar_window_hk = bar_window.clone();
         let state_hk = state.clone();
-        let cards_box_hk = cards_box.clone();
+        let bar_hk = bar.clone();
         let (toggle_tx, toggle_rx) = glib::MainContext::channel::<()>(glib::Priority::DEFAULT);
 
         // SIGUSR1 fallback (pkill -USR1 clipman)
@@ -983,7 +1430,7 @@ fn build_ui(app: &gtk::Application, config: &Config) -> Result<()> {
         );
 
         toggle_rx.attach(None, move |_| {
-            toggle_bar(&bar_window_hk, &state_hk, &cards_box_hk);
+            toggle_bar(&bar_hk, &state_hk);
             glib::ControlFlow::Continue
         });
 
@@ -998,16 +1445,15 @@ fn build_ui(app: &gtk::Application, config: &Config) -> Result<()> {
             })
             .spawn();
 
-            let bar_window = bar_window.clone();
             let state = state.clone();
-            let cards_box = cards_box.clone();
+            let bar = bar.clone();
             let app = app.clone();
             let config = config.clone();
             let provider = provider.clone();
             glib::timeout_add_local(Duration::from_millis(100), move || {
                 loop {
                     match tray_rx.try_recv() {
-                        Ok(TrayAction::Toggle) => toggle_bar(&bar_window, &state, &cards_box),
+                        Ok(TrayAction::Toggle) => toggle_bar(&bar, &state),
                         Ok(TrayAction::Settings) => {
                             open_settings_dialog(&config, &provider, &state, hotkey_update_tx.clone());
                         }
@@ -1047,6 +1493,19 @@ fn save_config(config: &Config) {
 
 fn preset_themes() -> Vec<(&'static str, Theme)> {
     vec![
+        ("Hyprland", Theme {
+            bar_bg: "rgba(22, 31, 36, 0.82)".into(),
+            card_bg: "rgba(41, 50, 57, 0.55)".into(),
+            card_hover_bg: "rgba(56, 66, 75, 0.75)".into(),
+            text_primary: "#e6ebf2".into(),
+            text_secondary: "#8893ab".into(),
+            close_bg: "rgba(175, 185, 216, 0.08)".into(),
+            close_hover_bg: "rgba(175, 185, 216, 0.17)".into(),
+            border_color: "rgba(175, 185, 216, 0.20)".into(),
+            border_radius: 18,
+            font_family: "Rubik, Adwaita Sans, Inter, sans-serif".into(),
+            ..Theme::default()
+        }),
         ("Default Light", Theme {
             bar_bg: "rgba(240, 242, 245, 0.70)".into(),
             card_bg: "rgba(255, 255, 255, 0.85)".into(),
@@ -1058,6 +1517,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(0, 0, 0, 0.08)".into(),
             border_radius: 14,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("Default Dark", Theme {
             bar_bg: "rgba(30, 30, 30, 0.70)".into(),
@@ -1070,6 +1530,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(255, 255, 255, 0.08)".into(),
             border_radius: 14,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("Dracula", Theme {
             bar_bg: "rgba(40, 42, 54, 0.70)".into(),
@@ -1082,6 +1543,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(98, 114, 164, 0.3)".into(),
             border_radius: 12,
             font_family: "JetBrains Mono, Fira Code, monospace".into(),
+            ..Theme::default()
         }),
         ("Nord", Theme {
             bar_bg: "rgba(46, 52, 64, 0.70)".into(),
@@ -1094,6 +1556,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(136, 192, 208, 0.2)".into(),
             border_radius: 10,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("Solarized Dark", Theme {
             bar_bg: "rgba(0, 43, 54, 0.70)".into(),
@@ -1106,6 +1569,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(38, 139, 210, 0.2)".into(),
             border_radius: 8,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("Solarized Light", Theme {
             bar_bg: "rgba(253, 246, 227, 0.70)".into(),
@@ -1118,6 +1582,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(38, 139, 210, 0.15)".into(),
             border_radius: 8,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("Monokai", Theme {
             bar_bg: "rgba(39, 40, 34, 0.70)".into(),
@@ -1130,6 +1595,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(249, 38, 114, 0.2)".into(),
             border_radius: 8,
             font_family: "JetBrains Mono, Fira Code, monospace".into(),
+            ..Theme::default()
         }),
         ("Gruvbox Dark", Theme {
             bar_bg: "rgba(40, 40, 40, 0.70)".into(),
@@ -1142,6 +1608,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(168, 153, 132, 0.2)".into(),
             border_radius: 6,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("One Dark", Theme {
             bar_bg: "rgba(40, 44, 52, 0.70)".into(),
@@ -1154,6 +1621,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(97, 175, 239, 0.2)".into(),
             border_radius: 10,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
         ("Tokyo Night", Theme {
             bar_bg: "rgba(26, 27, 38, 0.70)".into(),
@@ -1166,6 +1634,7 @@ fn preset_themes() -> Vec<(&'static str, Theme)> {
             border_color: "rgba(122, 162, 247, 0.2)".into(),
             border_radius: 12,
             font_family: "Inter, Cantarell, sans-serif".into(),
+            ..Theme::default()
         }),
     ]
 }
@@ -1178,6 +1647,7 @@ fn open_settings_dialog(
 ) {
     let dialog = gtk::Window::new(gtk::WindowType::Toplevel);
     dialog.set_title("ClipMan — Settings");
+    dialog.style_context().add_class("clipman-settings");
     dialog.set_default_size(460, 420);
     dialog.set_resizable(false);
     dialog.set_position(gtk::WindowPosition::Center);
@@ -1322,24 +1792,326 @@ fn open_settings_dialog(
     }
 }
 
-fn toggle_bar(
-    bar_window: &Rc<gtk::ApplicationWindow>,
-    state: &Rc<RefCell<AppState>>,
-    cards_box: &Rc<gtk::Box>,
-) {
-    let visible = state.borrow().visible;
-    if visible {
-        bar_window.hide();
-        state.borrow_mut().visible = false;
-    } else {
-        rebuild_cards(cards_box, state);
-        bar_window.show_all();
-        bar_window.present();
-        state.borrow_mut().visible = true;
+/// Widgets of the panel that change after it is built.
+struct Bar {
+    window: gtk::Window,
+    cards: gtk::Box,
+    pager: gtk::Box,
+    count: gtk::Label,
+    search: gtk::Entry,
+    config: Rc<RefCell<Config>>,
+    provider: Rc<gtk::CssProvider>,
+    /// Cards per page and their width, from the monitor the panel opens on
+    layout: Cell<(usize, i32)>,
+}
+
+impl Bar {
+    fn page_size(&self) -> usize {
+        self.layout.get().0
+    }
+
+    /// Sizes the panel for a monitor of the given width.
+    fn fit(&self, monitor_width: i32) {
+        let percent = self.config.borrow().width_percent.clamp(30, 100);
+        let inner = monitor_width * percent / 100 - BAR_INSET;
+        let n = ((inner + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).max(1);
+        self.layout.set((n as usize, (inner - (n - 1) * CARD_GAP) / n));
+        self.cards.set_size_request(inner, CARD_HEIGHT);
+    }
+
+    /// Picks up colours and width edited in config.json since the panel was last open.
+    fn reload_look(&self) {
+        let Some(new) = config_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Config>(&t).ok())
+        else { return };
+        let _ = self.provider.load_from_data(new.theme.to_css().as_bytes());
+        let mut config = self.config.borrow_mut();
+        config.theme = new.theme;
+        config.width_percent = new.width_percent;
     }
 }
 
-fn poll_clipboard(state: &Rc<RefCell<AppState>>, cards_box: &Rc<gtk::Box>) {
+/// The monitor Hyprland has focused; GTK cannot tell before the panel is mapped.
+fn focused_monitor() -> Option<gdk::Monitor> {
+    let display = gdk::Display::default()?;
+    let focused = || {
+        let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+        let m = list.into_iter().find(|m| m["focused"] == true)?;
+        let (x, y) = (m["x"].as_i64()? as i32, m["y"].as_i64()? as i32);
+        (0..display.n_monitors())
+            .filter_map(|i| display.monitor(i))
+            .find(|m| (m.geometry().x(), m.geometry().y()) == (x, y))
+    };
+    focused().or_else(|| display.monitor(0))
+}
+
+fn with_class<W: IsA<gtk::Widget>>(widget: W, class: &str) -> W {
+    for c in class.split(' ') {
+        widget.style_context().add_class(c);
+    }
+    widget
+}
+
+fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    let ctx = widget.style_context();
+    if on { ctx.add_class(class) } else { ctx.remove_class(class) }
+}
+
+fn icon_button(name: &str, size: i32, class: &str, tooltip: &str) -> gtk::Button {
+    let button = with_class(gtk::Button::new(), class);
+    button.add(&icon(name, size));
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some(tooltip));
+    button.set_valign(gtk::Align::Center);
+    button
+}
+
+fn divider(orientation: gtk::Orientation) -> gtk::Box {
+    with_class(gtk::Box::new(orientation, 0), "clipman-divider")
+}
+
+fn key_cap(child: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let cap = with_class(gtk::Box::new(gtk::Orientation::Horizontal, 0), "clipman-key");
+    cap.set_valign(gtk::Align::Center);
+    cap.pack_start(child, true, false, 0);
+    cap
+}
+
+fn build_bar(
+    window: &gtk::Window,
+    state: &Rc<RefCell<AppState>>,
+    config: &Rc<RefCell<Config>>,
+    provider: &Rc<gtk::CssProvider>,
+) -> (Rc<Bar>, gtk::Box) {
+    use gtk::Orientation::{Horizontal, Vertical};
+
+    let root = with_class(gtk::Box::new(Vertical, 14), "clipman-bar");
+
+    // ── Header: brand, filters, search, tools ──
+    let header = gtk::Box::new(Horizontal, 12);
+    header.pack_start(&with_class(icon("logo", 30), "clipman-logo"), false, false, 0);
+    header.pack_start(&with_class(gtk::Label::new(Some("Clipman")), "clipman-title"), false, false, 0);
+    let sep = divider(Vertical);
+    sep.set_margin_top(8);
+    sep.set_margin_bottom(8);
+    sep.set_margin_start(6);
+    header.pack_start(&sep, false, false, 0);
+
+    let filter_box = gtk::Box::new(Horizontal, 4);
+    let filter_buttons: Vec<gtk::Button> = FILTERS
+        .iter()
+        .map(|(_, icon_name, label)| {
+            let content = gtk::Box::new(Horizontal, 8);
+            content.pack_start(&icon(icon_name, 17), false, false, 0);
+            content.pack_start(&gtk::Label::new(Some(label)), false, false, 0);
+            let button = with_class(gtk::Button::new(), "clipman-filter");
+            button.set_focus_on_click(false);
+            button.set_valign(gtk::Align::Center);
+            button.add(&content);
+            filter_box.pack_start(&button, false, false, 0);
+            button
+        })
+        .collect();
+    set_class(&filter_buttons[0], "active", true);
+    header.pack_start(&filter_box, false, false, 0);
+
+    let close_btn = icon_button("close", 18, "clipman-tool", "Kapat");
+    let clear_btn = icon_button("trash", 18, "clipman-tool", "Temizle (sabitler kalır)");
+    header.pack_end(&close_btn, false, false, 0);
+    header.pack_end(&clear_btn, false, false, 0);
+    let sep = divider(Vertical);
+    sep.set_margin_top(8);
+    sep.set_margin_bottom(8);
+    header.pack_end(&sep, false, false, 0);
+
+    let search = gtk::Entry::new();
+    search.set_has_frame(false);
+    search.set_placeholder_text(Some("Panoda ara"));
+    search.set_width_chars(20);
+    let search_box = with_class(gtk::Box::new(Horizontal, 8), "clipman-search");
+    search_box.set_valign(gtk::Align::Center);
+    search_box.pack_start(&with_class(icon("search", 16), "clipman-muted"), false, false, 0);
+    search_box.pack_start(&search, true, true, 0);
+    search_box.pack_start(&key_cap(&gtk::Label::new(Some("/"))), false, false, 0);
+    header.pack_end(&search_box, false, false, 0);
+    root.pack_start(&header, false, false, 0);
+
+    // ── Cards ──
+    let cards = gtk::Box::new(Horizontal, CARD_GAP);
+    root.pack_start(&cards, false, false, 0);
+    root.pack_start(&divider(Horizontal), false, false, 0);
+
+    // ── Footer: count, pages, keys ──
+    let footer = gtk::Box::new(Horizontal, 8);
+    let dot = with_class(gtk::Box::new(Horizontal, 0), "clipman-status");
+    dot.set_valign(gtk::Align::Center);
+    dot.set_margin_start(6);
+    let count = with_class(gtk::Label::new(None), "clipman-muted");
+    footer.pack_start(&dot, false, false, 0);
+    footer.pack_start(&count, false, false, 0);
+    let pager = gtk::Box::new(Horizontal, 6);
+    footer.set_center_widget(Some(&pager));
+
+    let keys = gtk::Box::new(Horizontal, 6);
+    let hint = |caps: &[gtk::Box], text: &str| {
+        for cap in caps {
+            keys.pack_start(cap, false, false, 0);
+        }
+        let label = with_class(gtk::Label::new(Some(text)), "clipman-muted");
+        label.set_margin_end(14);
+        keys.pack_start(&label, false, false, 0);
+    };
+    hint(&[key_cap(&icon("left", 12)), key_cap(&icon("right", 12))], "Gezin");
+    hint(&[key_cap(&icon("enter", 12))], "Kopyala");
+    hint(&[key_cap(&gtk::Label::new(Some("Esc")))], "Kapat");
+    footer.pack_end(&keys, false, false, 0);
+    root.pack_start(&footer, false, false, 0);
+
+    let bar = Rc::new(Bar {
+        window: window.clone(),
+        cards,
+        pager,
+        count,
+        search,
+        config: config.clone(),
+        provider: provider.clone(),
+        layout: Cell::new((1, CARD_MIN_WIDTH)),
+    });
+    bar.fit(1920);
+
+    // ── Wiring ──
+    {
+        let (bar, state) = (bar.clone(), state.clone());
+        close_btn.connect_clicked(move |_| hide_bar(&bar, &state));
+    }
+    {
+        let (bar, state) = (bar.clone(), state.clone());
+        clear_btn.connect_clicked(move |_| {
+            state.borrow_mut().clear();
+            rebuild_cards(&bar, &state);
+        });
+    }
+    for (i, button) in filter_buttons.iter().enumerate() {
+        let (bar, state, all) = (bar.clone(), state.clone(), filter_buttons.clone());
+        button.connect_clicked(move |_| {
+            for (j, b) in all.iter().enumerate() {
+                set_class(b, "active", i == j);
+            }
+            {
+                let mut st = state.borrow_mut();
+                st.filter = FILTERS[i].0;
+                st.selected = 0;
+            }
+            rebuild_cards(&bar, &state);
+        });
+    }
+    {
+        let (weak, state) = (Rc::downgrade(&bar), state.clone());
+        bar.search.connect_changed(move |entry| {
+            let Some(bar) = weak.upgrade() else { return };
+            {
+                let mut st = state.borrow_mut();
+                st.query = entry.text().trim().to_string();
+                st.selected = 0;
+            }
+            rebuild_cards(&bar, &state);
+        });
+    }
+    for focused in [true, false] {
+        let search_box = search_box.clone();
+        let on_focus = move |_: &gtk::Entry, _: &gdk::EventFocus| {
+            set_class(&search_box, "focused", focused);
+            glib::Propagation::Proceed
+        };
+        if focused {
+            bar.search.connect_focus_in_event(on_focus);
+        } else {
+            bar.search.connect_focus_out_event(on_focus);
+        }
+    }
+    {
+        let (weak, state) = (Rc::downgrade(&bar), state.clone());
+        window.connect_key_press_event(move |window, event| {
+            use gdk::keys::constants as key;
+            let Some(bar) = weak.upgrade() else { return glib::Propagation::Proceed };
+            match event.keyval() {
+                key::Escape => hide_bar(&bar, &state),
+                key::Left => move_selection(&bar, &state, -1),
+                key::Right => move_selection(&bar, &state, 1),
+                // A button focused with Tab keeps its own Enter
+                key::Return | key::KP_Enter
+                    if !window.focused_widget().is_some_and(|w| w.is::<gtk::Button>()) =>
+                {
+                    let entry = {
+                        let st = state.borrow();
+                        st.filtered().get(st.selected).map(|e| (*e).clone())
+                    };
+                    if let Some(entry) = entry {
+                        copy_entry(&bar, &state, &entry);
+                    }
+                }
+                key::slash if !bar.search.has_focus() => bar.search.grab_focus(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+    }
+    {
+        let (weak, state) = (Rc::downgrade(&bar), state.clone());
+        window.add_events(gdk::EventMask::SCROLL_MASK);
+        window.connect_scroll_event(move |_, event| {
+            let Some(bar) = weak.upgrade() else { return glib::Propagation::Proceed };
+            let page = state.borrow().selected / bar.page_size();
+            match event.direction() {
+                gdk::ScrollDirection::Up | gdk::ScrollDirection::Left => {
+                    go_to_page(&bar, &state, page.saturating_sub(1))
+                }
+                gdk::ScrollDirection::Down | gdk::ScrollDirection::Right => {
+                    go_to_page(&bar, &state, page + 1)
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+    }
+
+    rebuild_cards(&bar, state);
+    (bar, root)
+}
+
+fn hide_bar(bar: &Bar, state: &Rc<RefCell<AppState>>) {
+    bar.window.hide();
+    state.borrow_mut().visible = false;
+}
+
+fn copy_entry(bar: &Bar, state: &Rc<RefCell<AppState>>, entry: &ClipEntry) {
+    write_to_clipboard(entry);
+    hide_bar(bar, state);
+}
+
+fn toggle_bar(bar: &Rc<Bar>, state: &Rc<RefCell<AppState>>) {
+    if state.borrow().visible {
+        hide_bar(bar, state);
+        return;
+    }
+    state.borrow_mut().selected = 0;
+    bar.reload_look();
+    if let Some(monitor) = focused_monitor() {
+        bar.window.set_monitor(&monitor);
+        bar.fit(monitor.geometry().width());
+    }
+    bar.search.set_text("");
+    rebuild_cards(bar, state);
+    bar.window.show_all();
+    bar.window.present();
+    // Arrow keys and Enter drive the cards until "/" is pressed
+    bar.window.set_focus(None::<&gtk::Widget>);
+    state.borrow_mut().visible = true;
+}
+
+fn poll_clipboard(state: &Rc<RefCell<AppState>>, bar: &Rc<Bar>) {
     let mut changed = false;
 
     // Try image first (prevents binary image data being misread as text)
@@ -1359,117 +2131,337 @@ fn poll_clipboard(state: &Rc<RefCell<AppState>>, cards_box: &Rc<gtk::Box>) {
     }
 
     if changed && state.borrow().visible {
-        rebuild_cards(cards_box, state);
+        rebuild_cards(bar, state);
     }
 }
 
-fn rebuild_cards(cards_box: &gtk::Box, state: &Rc<RefCell<AppState>>) {
-    // Clear existing cards
-    for child in cards_box.children() {
-        cards_box.remove(&child);
-    }
-
-    let entries = state.borrow().entries.clone();
-
-    if entries.is_empty() {
-        let empty_label = gtk::Label::new(Some("Pano geçmişi boş"));
-        empty_label.style_context().add_class("clipman-empty");
-        empty_label.set_hexpand(true);
-        cards_box.pack_start(&empty_label, true, true, 20);
-        cards_box.show_all();
+fn move_selection(bar: &Rc<Bar>, state: &Rc<RefCell<AppState>>, delta: isize) {
+    let page_size = bar.page_size();
+    let (old, new) = {
+        let mut st = state.borrow_mut();
+        let last = st.filtered().len().saturating_sub(1);
+        let old = st.selected;
+        st.selected = old.saturating_add_signed(delta).min(last);
+        (old, st.selected)
+    };
+    if old / page_size != new / page_size {
+        rebuild_cards(bar, state);
         return;
     }
+    for (i, card) in bar.cards.children().iter().enumerate() {
+        if let Some(inner) = card.downcast_ref::<gtk::EventBox>().and_then(|c| c.child()) {
+            set_class(&inner, "selected", i == new % page_size);
+        }
+    }
+}
 
-    for entry in &entries {
-        let card = build_card(entry, state, cards_box);
-        cards_box.pack_start(&card, false, false, 0);
+fn go_to_page(bar: &Rc<Bar>, state: &Rc<RefCell<AppState>>, page: usize) {
+    {
+        let mut st = state.borrow_mut();
+        let first = page * bar.page_size();
+        if first >= st.filtered().len() || page == st.selected / bar.page_size() {
+            return;
+        }
+        st.selected = first;
+    }
+    rebuild_cards(bar, state);
+}
+
+/// Redraws the current page, the page dots and the count.
+fn rebuild_cards(bar: &Rc<Bar>, state: &Rc<RefCell<AppState>>) {
+    for child in bar.cards.children().iter().chain(&bar.pager.children()) {
+        child.parent().and_then(|p| p.downcast::<gtk::Box>().ok()).inspect(|p| p.remove(child));
     }
 
-    cards_box.show_all();
+    let page_size = bar.page_size();
+    let (entries, total, selected, has_history) = {
+        let mut st = state.borrow_mut();
+        let total = st.filtered().len();
+        st.selected = st.selected.min(total.saturating_sub(1));
+        let first = st.selected / page_size * page_size;
+        let page: Vec<ClipEntry> = st.filtered().into_iter().skip(first).take(page_size).cloned().collect();
+        (page, total, st.selected, !st.entries.is_empty())
+    };
+
+    bar.count.set_text(&format!("{total} öğe"));
+
+    if entries.is_empty() {
+        let text = if has_history { "Eşleşen öğe yok" } else { "Kopyaladıkların burada görünür" };
+        let empty = with_class(gtk::Label::new(Some(text)), "clipman-muted");
+        bar.cards.pack_start(&empty, true, true, 0);
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        let card = build_card(entry, i == selected % page_size, state, bar);
+        bar.cards.pack_start(&card, false, false, 0);
+    }
+    bar.cards.show_all();
+
+    // At most nine dots, centred on the current page
+    let pages = total.div_ceil(page_size);
+    let current = selected / page_size;
+    if pages > 1 {
+        let first = current.saturating_sub(4).min(pages.saturating_sub(9));
+        for page in first..pages.min(first + 9) {
+            let dot = with_class(gtk::Button::new(), "clipman-page");
+            set_class(&dot, "active", page == current);
+            dot.set_focus_on_click(false);
+            dot.set_valign(gtk::Align::Center);
+            dot.set_tooltip_text(Some(&format!("Sayfa {}", page + 1)));
+            let (bar_ref, state) = (bar.clone(), state.clone());
+            dot.connect_clicked(move |_| go_to_page(&bar_ref, &state, page));
+            bar.pager.pack_start(&dot, false, false, 0);
+        }
+    }
+    bar.pager.show_all();
+}
+
+fn luminance(c: &gdk::RGBA) -> f64 {
+    0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+}
+
+/// Paints image and colour cards edge to edge, below the card's own content.
+fn draw_card_art(card: &gtk::Box, cr: &gtk::cairo::Context, kind: Kind, art: Option<&Pixbuf>) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let (w, h) = (card.allocated_width() as f64, card.allocated_height() as f64);
+    let ctx = card.style_context();
+    let r = ctx.style_property_for_state("border-radius", ctx.state()).get::<i32>().unwrap_or(14) as f64;
+
+    let _ = cr.save();
+    cr.new_sub_path();
+    cr.arc(w - r, r, r, -FRAC_PI_2, 0.0);
+    cr.arc(w - r, h - r, r, 0.0, FRAC_PI_2);
+    cr.arc(r, h - r, r, FRAC_PI_2, PI);
+    cr.arc(r, r, r, PI, PI + FRAC_PI_2);
+    cr.close_path();
+    cr.clip();
+
+    if let Kind::Color(c) = kind {
+        cr.set_source_rgb(c.red(), c.green(), c.blue());
+        let _ = cr.paint();
+        for (radius, x, y) in [(0.62, 1.05, 0.88), (0.42, 1.05, 1.0)] {
+            cr.arc(w * x, h * y, h * radius, 0.0, TAU);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+        }
+    } else if let Some(art) = art {
+        cr.set_source_pixbuf(art, (w - art.width() as f64) / 2.0, (h - art.height() as f64) / 2.0);
+        let _ = cr.paint();
+        // Darkened top and bottom keep the labels readable on any picture
+        let shade = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+        for (stop, alpha) in [(0.0, 0.70), (0.35, 0.10), (0.65, 0.10), (1.0, 0.75)] {
+            shade.add_color_stop_rgba(stop, 0.02, 0.05, 0.08, alpha);
+        }
+        if cr.set_source(&shade).is_ok() {
+            let _ = cr.paint();
+        }
+    }
+    let _ = cr.restore();
+}
+
+fn card_label(text: &str, class: &str, chars: i32, lines: i32) -> gtk::Label {
+    let label = with_class(gtk::Label::new(Some(text)), class);
+    label.set_line_wrap(true);
+    label.set_line_wrap_mode(pango::WrapMode::WordChar);
+    label.set_max_width_chars(chars);
+    label.set_lines(lines);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    label.set_xalign(0.0);
+    label.set_yalign(0.0);
+    label
 }
 
 fn build_card(
     entry: &ClipEntry,
+    selected: bool,
     state: &Rc<RefCell<AppState>>,
-    cards_box_ref: &gtk::Box,
+    bar: &Rc<Bar>,
 ) -> gtk::Widget {
-    let card_inner = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    card_inner.set_size_request(CARD_WIDTH, CARD_HEIGHT);
+    use gtk::Orientation::{Horizontal, Vertical};
 
-    // ── Type icon row ──
-    let icon_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let type_icon = gtk::Label::new(Some(entry.type_icon()));
-    type_icon.style_context().add_class("clipman-card-type-icon");
-    icon_row.pack_start(&type_icon, false, false, 0);
+    let kind = entry.kind();
+    let (kind_class, kind_icon, kind_name) = kind.look();
+    let card = with_class(gtk::Box::new(Vertical, 10), "clipman-card");
+    let card_width = bar.layout.get().1;
+    card.set_size_request(card_width, CARD_HEIGHT);
+    set_class(&card, kind_class, true);
+    set_class(&card, "selected", selected);
 
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    icon_row.pack_start(&spacer, true, true, 0);
+    // ── Kind, age, delete ──
+    let head = gtk::Box::new(Horizontal, 9);
+    head.pack_start(&with_class(icon(kind_icon, 19), "clipman-card-icon"), false, false, 0);
+    head.pack_start(&with_class(gtk::Label::new(Some(kind_name)), "clipman-card-kind"), false, false, 0);
+    let delete_btn = icon_button("close", 12, "clipman-action", "Sil (orta tık)");
+    head.pack_end(&with_class(gtk::Label::new(Some(&entry.time_ago())), "clipman-muted"), false, false, 0);
+    head.pack_end(&delete_btn, false, false, 0);
+    card.pack_start(&head, false, false, 0);
 
-    if entry.pinned {
-        let pin_label = gtk::Label::new(Some("📌"));
-        icon_row.pack_start(&pin_label, false, false, 0);
-    }
-
-    card_inner.pack_start(&icon_row, false, false, 0);
-
-    // ── Content preview ──
-    match &entry.content {
-        ClipContent::Image { path, .. } => {
-            if let Ok(pixbuf) = Pixbuf::from_file_at_scale(path, CARD_WIDTH - 20, CARD_HEIGHT - 40, true) {
-                let image = gtk::Image::from_pixbuf(Some(&pixbuf));
-                card_inner.pack_start(&image, true, true, 0);
-            } else {
-                let fallback = gtk::Label::new(Some(&entry.preview_text()));
-                fallback.style_context().add_class("clipman-card-text");
-                fallback.set_line_wrap(true);
-                fallback.set_max_width_chars(20);
-                card_inner.pack_start(&fallback, true, true, 0);
-            }
+    // ── Content ──
+    // An overlay child never asks for room, so long text is clipped instead of
+    // stretching the card.
+    let slot = gtk::Overlay::new();
+    slot.add(&gtk::Box::new(Vertical, 0));
+    card.pack_start(&slot, true, true, 0);
+    let mut meta = String::new();
+    match (&entry.content, kind) {
+        (ClipContent::Image { path, width, height }, _) => {
+            meta = entry.preview_text();
+            let (w, h) = ((*width).max(1) as f64, (*height).max(1) as f64);
+            let scale = (card_width as f64 / w).max(CARD_HEIGHT as f64 / h);
+            let art = Pixbuf::from_file_at_scale(
+                path,
+                (w * scale).ceil() as i32,
+                (h * scale).ceil() as i32,
+                false,
+            ).ok();
+            card.connect_draw(move |c, cr| {
+                draw_card_art(c, cr, kind, art.as_ref());
+                glib::Propagation::Proceed
+            });
+        }
+        (_, Kind::Color(rgba)) => {
+            meta = entry.preview_text();
+            set_class(&card, if luminance(&rgba) > 0.6 { "ink-dark" } else { "ink-light" }, true);
+            card.connect_draw(move |c, cr| {
+                draw_card_art(c, cr, kind, None);
+                glib::Propagation::Proceed
+            });
+        }
+        (ClipContent::Text(text), Kind::Code(lang)) => {
+            meta = lang.to_string();
+            let snippet: Vec<String> = text
+                .trim_matches('\n')
+                .lines()
+                .take(6)
+                .map(|l| truncate_chars(&l.replace('\t', "  "), (card_width - 30) as usize / 8 - 1))
+                .collect();
+            let label = with_class(gtk::Label::new(None), "clipman-card-text code");
+            label.set_markup(&highlight(&snippet.join("\n"), &bar.config.borrow().theme));
+            label.set_xalign(0.0);
+            label.set_yalign(0.0);
+            slot.add_overlay(&label);
+            slot.set_overlay_pass_through(&label, true);
+        }
+        (ClipContent::Link(url), _) => {
+            let (title, host) = link_parts(url);
+            let row = gtk::Box::new(Horizontal, 11);
+            let initial = host.chars().next().unwrap_or('?').to_uppercase().to_string();
+            let badge = with_class(gtk::Label::new(Some(&initial)), "clipman-link-host");
+            badge.set_valign(gtk::Align::Center);
+            row.pack_start(&badge, false, false, 0);
+            let texts = gtk::Box::new(Vertical, 2);
+            texts.set_valign(gtk::Align::Center);
+            texts.pack_start(&card_label(&title, "clipman-card-text short", 20, 2), false, false, 0);
+            texts.pack_start(&card_label(&host, "clipman-muted", 28, 1), false, false, 0);
+            row.pack_start(&texts, true, true, 0);
+            slot.add_overlay(&row);
+            slot.set_overlay_pass_through(&row, true);
         }
         _ => {
-            let text_label = gtk::Label::new(Some(&entry.preview_text()));
-            text_label.style_context().add_class("clipman-card-text");
-            text_label.set_line_wrap(true);
-            text_label.set_max_width_chars(20);
-            text_label.set_xalign(0.0);
-            text_label.set_yalign(0.0);
-            text_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            text_label.set_lines(4);
-            card_inner.pack_start(&text_label, true, true, 0);
+            let text = entry.preview_text();
+            let short = text.chars().count() <= 48 && text.lines().count() <= 3;
+            let label = if short {
+                card_label(&text, "clipman-card-text short", 18, 4)
+            } else {
+                // The line limit counts per paragraph, so cap the paragraphs too
+                let text: Vec<&str> = text.lines().take(7).collect();
+                card_label(&text.join("\n"), "clipman-card-text", 26, 6)
+            };
+            slot.add_overlay(&label);
+            slot.set_overlay_pass_through(&label, true);
         }
     }
 
-    // ── Time label ──
-    let time_label = gtk::Label::new(Some(&entry.time_ago()));
-    time_label.style_context().add_class("clipman-card-time");
-    time_label.set_xalign(0.0);
-    card_inner.pack_end(&time_label, false, false, 0);
-
-    // ── Clickable card button ──
-    let button = gtk::Button::new();
-    button.set_relief(gtk::ReliefStyle::None);
-    button.set_focus_on_click(false);
-    button.style_context().add_class("clipman-card");
-    button.add(&card_inner);
-
-    let entry_clone = entry.clone();
-    let state_clone = state.clone();
-
-    // Find the bar window to hide it
-    button.connect_clicked(move |btn| {
-        write_to_clipboard(&entry_clone);
-
-        // Hide the bar window
-        if let Some(toplevel) = btn.toplevel() {
-            if let Ok(window) = toplevel.downcast::<gtk::Window>() {
-                window.hide();
+    // ── Foot: details left, actions right ──
+    let foot = gtk::Box::new(Horizontal, 4);
+    let pin_btn = icon_button("pin", 17, "clipman-action", if entry.pinned { "Sabitlemeyi kaldır" } else { "Sabitle" });
+    if entry.pinned {
+        set_class(&pin_btn, "pinned", true);
+        set_class(&pin_btn, "always", true);
+    }
+    let copy_btn = icon_button("enter", 15, "clipman-action clipman-copy", "Kopyala");
+    if let ClipContent::Link(url) = &entry.content {
+        let open_btn = icon_button("open", 17, "clipman-action always", "Tarayıcıda aç");
+        let (bar, state, url) = (bar.clone(), state.clone(), url.trim().to_string());
+        open_btn.connect_clicked(move |_| {
+            if let Err(err) = gtk::gio::AppInfo::launch_default_for_uri(&url, gtk::gio::AppLaunchContext::NONE) {
+                eprintln!("clipman: bağlantı açılamadı: {err}");
             }
-        }
-        state_clone.borrow_mut().visible = false;
-    });
+            hide_bar(&bar, &state);
+        });
+        foot.pack_end(&open_btn, false, false, 0);
+    }
+    foot.pack_end(&copy_btn, false, false, 0);
+    if meta.is_empty() {
+        set_class(&pin_btn, "flush", true);
+        foot.pack_start(&pin_btn, false, false, 0);
+    } else {
+        foot.pack_start(&with_class(gtk::Label::new(Some(&meta)), "clipman-muted clipman-meta"), false, false, 0);
+        foot.pack_end(&pin_btn, false, false, 0);
+    }
+    card.pack_end(&foot, false, false, 0);
 
-    // Tooltip with full content
-    button.set_tooltip_text(Some(&entry.preview_text()));
+    // ── Card surface: hover, click, drag ──
+    let root = gtk::EventBox::new();
+    root.add(&card);
+    root.set_tooltip_text(Some(&entry.preview_text()));
+    {
+        let card = card.clone();
+        root.connect_enter_notify_event(move |_, _| {
+            set_class(&card, "hover", true);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let card = card.clone();
+        root.connect_leave_notify_event(move |_, ev| {
+            // Moving onto one of the card's own buttons is not leaving it
+            if ev.detail() != gdk::NotifyType::Inferior {
+                set_class(&card, "hover", false);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let (bar, state, entry) = (bar.clone(), state.clone(), entry.clone());
+        copy_btn.connect_clicked(move |_| copy_entry(&bar, &state, &entry));
+    }
+    {
+        let (bar, state, id) = (bar.clone(), state.clone(), entry.id);
+        pin_btn.connect_clicked(move |_| {
+            state.borrow_mut().toggle_pin(id);
+            rebuild_cards(&bar, &state);
+        });
+    }
+    {
+        let (bar, state, entry) = (bar.clone(), state.clone(), entry.clone());
+        delete_btn.connect_clicked(move |_| {
+            // Clear the clipboard if it still holds this entry, or the next poll re-adds it
+            let is_image = matches!(entry.content, ClipContent::Image { .. });
+            let newest = state.borrow().newest().is_some_and(|e| e.id == entry.id);
+            if newest || (entry.pinned && is_image) {
+                let _ = Command::new("wl-copy").arg("--clear").status();
+            }
+            state.borrow_mut().remove(entry.id);
+            rebuild_cards(&bar, &state);
+        });
+    }
+    {
+        let (bar, state, entry) = (bar.clone(), state.clone(), entry.clone());
+        root.connect_button_release_event(move |w, ev| {
+            let (x, y) = ev.position();
+            let inside = x >= 0.0 && y >= 0.0
+                && x < w.allocated_width() as f64 && y < w.allocated_height() as f64;
+            match ev.button() {
+                1 if inside => copy_entry(&bar, &state, &entry),
+                2 if inside => delete_btn.clicked(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+    }
 
     // ── Drag & Drop ──
     {
@@ -1481,7 +2473,7 @@ fn build_card(
                 gtk::TargetEntry::new("text/uri-list", gtk::TargetFlags::OTHER_APP, 1),
                 gtk::TargetEntry::new("image/png", gtk::TargetFlags::OTHER_APP, 2),
             ];
-            button.drag_source_set(gdk::ModifierType::BUTTON1_MASK, &targets, gdk::DragAction::COPY);
+            root.drag_source_set(gdk::ModifierType::BUTTON1_MASK, &targets, gdk::DragAction::COPY);
         } else if is_file {
             let targets = vec![
                 gtk::TargetEntry::new("text/uri-list", gtk::TargetFlags::OTHER_APP, 1),
@@ -1489,17 +2481,17 @@ fn build_card(
                 gtk::TargetEntry::new("UTF8_STRING", gtk::TargetFlags::OTHER_APP, 0),
                 gtk::TargetEntry::new("STRING", gtk::TargetFlags::OTHER_APP, 0),
             ];
-            button.drag_source_set(gdk::ModifierType::BUTTON1_MASK, &targets, gdk::DragAction::COPY);
+            root.drag_source_set(gdk::ModifierType::BUTTON1_MASK, &targets, gdk::DragAction::COPY);
         } else {
             // Use GTK's built-in text target set — handles atom negotiation across X11/Wayland
-            button.drag_source_set(gdk::ModifierType::BUTTON1_MASK, &[], gdk::DragAction::COPY);
-            button.drag_source_add_text_targets();
+            root.drag_source_set(gdk::ModifierType::BUTTON1_MASK, &[], gdk::DragAction::COPY);
+            root.drag_source_add_text_targets();
         }
 
-        button.drag_source_set_icon_name("edit-paste-symbolic");
+        root.drag_source_set_icon_name("edit-paste-symbolic");
 
         let entry_drag = entry.clone();
-        button.connect_drag_data_get(move |_, _, selection_data, info, _| {
+        root.connect_drag_data_get(move |_, _, selection_data, info, _| {
             match (&entry_drag.content, info) {
                 // Image → file URI (Chrome, browsers)
                 (ClipContent::Image { path, .. }, 1) => {
@@ -1527,7 +2519,7 @@ fn build_card(
         });
 
         // On drag start: make panel invisible (keeps widget realized so drag_data_get fires)
-        button.connect_drag_begin(move |btn, _| {
+        root.connect_drag_begin(move |btn, _| {
             if let Some(toplevel) = btn.toplevel() {
                 if let Ok(window) = toplevel.downcast::<gtk::Window>() {
                     window.set_opacity(0.0);
@@ -1537,7 +2529,7 @@ fn build_card(
 
         // On drag end: actually hide and reset opacity
         let state_drag = state.clone();
-        button.connect_drag_end(move |btn, _| {
+        root.connect_drag_end(move |btn, _| {
             if let Some(toplevel) = btn.toplevel() {
                 if let Ok(window) = toplevel.downcast::<gtk::Window>() {
                     window.hide();
@@ -1548,105 +2540,7 @@ fn build_card(
         });
     }
 
-    // ── Delete button (shown on hover, top-right corner) ──
-    let delete_btn = gtk::Button::with_label("×");
-    delete_btn.set_relief(gtk::ReliefStyle::None);
-    delete_btn.style_context().add_class("clipman-delete-btn");
-    delete_btn.set_halign(gtk::Align::End);
-    delete_btn.set_valign(gtk::Align::Start);
-    delete_btn.set_margin_top(5);
-    delete_btn.set_margin_end(5);
-    delete_btn.set_no_show_all(true);
-    delete_btn.hide();
-
-    // Hover: show delete button when card is hovered
-    let hovered = Rc::new(RefCell::new(false));
-
-    let del = delete_btn.clone();
-    let h = hovered.clone();
-    button.connect_enter_notify_event(move |_, _| {
-        *h.borrow_mut() = true;
-        del.show();
-        glib::Propagation::Proceed
-    });
-
-    let del = delete_btn.clone();
-    let h = hovered.clone();
-    button.connect_leave_notify_event(move |_, _| {
-        *h.borrow_mut() = false;
-        let del2 = del.clone();
-        let h2 = h.clone();
-        glib::timeout_add_local(Duration::from_millis(120), move || {
-            if !*h2.borrow() { del2.hide(); }
-            glib::ControlFlow::Break
-        });
-        glib::Propagation::Proceed
-    });
-
-    let h = hovered.clone();
-    delete_btn.connect_enter_notify_event(move |_, _| {
-        *h.borrow_mut() = true;
-        glib::Propagation::Proceed
-    });
-
-    let del = delete_btn.clone();
-    let h = hovered.clone();
-    delete_btn.connect_leave_notify_event(move |_, _| {
-        *h.borrow_mut() = false;
-        let del2 = del.clone();
-        let h2 = h.clone();
-        glib::timeout_add_local(Duration::from_millis(120), move || {
-            if !*h2.borrow() { del2.hide(); }
-            glib::ControlFlow::Break
-        });
-        glib::Propagation::Proceed
-    });
-
-    // Delete: if this entry is currently in clipboard, clear clipboard first
-    let entry_id = entry.id;
-    let entry_for_del = entry.clone();
-    let state_del = state.clone();
-    let cards_box_del = cards_box_ref.clone();
-    delete_btn.connect_clicked(move |_| {
-        let is_top = state_del.borrow()
-            .entries.first()
-            .map(|e| e.id == entry_id)
-            .unwrap_or(false);
-
-        if is_top {
-            // Clear clipboard so the deleted entry won't re-appear on next poll
-            match &entry_for_del.content {
-                ClipContent::Image { .. } => {
-                    let _ = Command::new("wl-copy").arg("--clear").status();
-                }
-                _ => {
-                    // Write empty string; wl-copy --clear clears all types
-                    let _ = Command::new("wl-copy").arg("--clear").status();
-                }
-            }
-        }
-
-        state_del.borrow_mut().remove(entry_id);
-        rebuild_cards(&cards_box_del, &state_del);
-    });
-
-    // Middle click on the card deletes it (same path as the × button)
-    let del = delete_btn.clone();
-    button.connect_button_press_event(move |_, ev| {
-        if ev.event_type() == gdk::EventType::ButtonPress && ev.button() == 2 {
-            del.clicked();
-            return glib::Propagation::Stop;
-        }
-        glib::Propagation::Proceed
-    });
-
-    // Wrap in overlay so delete button floats over the card
-    let overlay = gtk::Overlay::new();
-    overlay.add(&button);
-    overlay.add_overlay(&delete_btn);
-    overlay.show_all();
-    delete_btn.hide(); // re-hide after show_all
-    overlay.upcast::<gtk::Widget>()
+    root.upcast()
 }
 
 // libc for signal handling
@@ -1678,6 +2572,47 @@ mod tests {
         assert_eq!(px(0, 0), [0, 0, 0, 0]);
         assert_eq!(px(11, 11), [255, 173, 161, 250]);
         assert_eq!(px(11, 2), [253, 224, 231, 255]);
+    }
+
+    fn text_entry(id: u64, text: &str) -> ClipEntry {
+        ClipEntry { id, content: ClipContent::Text(text.into()), timestamp: String::new(), pinned: false }
+    }
+
+    #[test]
+    fn old_config_gets_default_accents() {
+        let theme: Theme = serde_json::from_str(r##"{"bar_bg": "#000", "link_color": "#ff0000"}"##).unwrap();
+        assert_eq!(theme.accent, "#3beed3");
+        assert!(theme.to_css().contains("alpha(#ff0000, 0.20)"));
+    }
+
+    #[test]
+    fn text_is_sorted_into_kinds() {
+        let kind = |t: &str| text_entry(1, t).kind();
+        assert!(matches!(kind("#2DD4BF"), Kind::Color(_)));
+        assert_eq!(kind("#123"), Kind::Text);
+        assert_eq!(kind("fn main() {\n    run();\n}"), Kind::Code("Rust"));
+        assert_eq!(kind("{\"a\": 1}"), Kind::Code("JSON"));
+        assert_eq!(kind("git push origin main"), Kind::Code("Shell"));
+        assert_eq!(kind("git ve ekmek al"), Kind::Text);
+        assert_eq!(kind("Yeni sürüm için son kontrolleri tamamla."), Kind::Text);
+    }
+
+    #[test]
+    fn filter_and_search() {
+        let e = text_entry(1, "ISPARTA siparişi");
+        assert!(e.matches(Filter::Text, "ısparta"));
+        assert!(!e.matches(Filter::Code, ""));
+        assert!(!e.matches(Filter::Pinned, ""));
+        assert!(!e.matches(Filter::All, "ankara"));
+    }
+
+    #[test]
+    fn link_is_split_into_title_and_host() {
+        assert_eq!(
+            link_parts("https://github.com/hyprwm/Hyprland/?tab=readme"),
+            ("Hyprland".into(), "github.com/hyprwm".into())
+        );
+        assert_eq!(link_parts("https://www.th.com.tr"), ("th.com.tr".into(), "th.com.tr".into()));
     }
 
     #[test]
